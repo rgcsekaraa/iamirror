@@ -1,0 +1,48 @@
+# Copy to jobs.yaml and edit.
+#
+# Identifiers are global on archive.org: prefix them with something unique to you.
+# control_item holds all state (manifest.json + run lock). Never delete it.
+control_item: CHANGE-ME-mirror-control
+
+defaults:
+  collection: opensource         # the collection any account can upload to
+  mediatype: data
+  part_size_mb: 100              # RAM per multipart part
+  multipart_threshold_mb: 2048   # files bigger than this upload in parts
+  max_buffer_mb: 512             # unknown-size files, if IA refuses multipart
+  max_item_gb: 0                 # e.g. 500 -> roll over to <item>-2, <item>-3 ...
+  max_attempts_per_file: 5       # then the file is parked as 'failed'
+  on_source_change: reupload     # or 'ignore'
+
+jobs:
+  # Hugging Face: a whole repo (or a filtered part of it), pinned to one commit per run
+  - name: imdb-dataset
+    item: CHANGE-ME-hf-stanfordnlp-imdb
+    title: "stanfordnlp/imdb (mirror)"
+    license: https://huggingface.co/datasets/stanfordnlp/imdb   # check the repo's license!
+    source:
+      type: hf
+      repo: stanfordnlp/imdb
+      repo_type: dataset          # model | dataset | space
+      revision: main
+      include: ["plain_text/*.parquet", "README.md"]
+
+  # Google Drive: a file or folder link/id. Needs GDRIVE_API_KEY (public shares)
+  # or GDRIVE_TOKEN (OAuth). Google Docs/Sheets have no bytes and are skipped.
+  # - name: my-drive-folder
+  #   item: CHANGE-ME-drive-folder
+  #   license: https://creativecommons.org/licenses/by/4.0/
+  #   source:
+  #     type: gdrive
+  #     id: https://drive.google.com/drive/folders/XXXXXXXXXXXXXXXXXXXX
+
+  # Direct links
+  # - name: some-files
+  #   item: CHANGE-ME-misc
+  #   license: https://creativecommons.org/publicdomain/zero/1.0/
+  #   prefix: downloads/          # folder inside the item
+  #   source:
+  #     type: url
+  #     urls:
+  #       - https://example.org/file1.zip
+  #       - https://example.org/file2.tar.gz

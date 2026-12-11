@@ -1,0 +1,23 @@
+# Live config used by GitHub Actions. See jobs.example.yaml for all options.
+control_item: iamirror-mirror-control
+
+defaults:
+  collection: opensource
+  mediatype: data
+  part_size_mb: 100
+  multipart_threshold_mb: 2048
+  max_attempts_per_file: 5
+  on_source_change: reupload
+
+jobs:
+  - name: gpt2-xl
+    item: iamirror-hf-gpt2-xl
+    title: "openai-community/gpt2-xl (mirror)"
+    description: "Mirror of the Hugging Face model repository openai-community/gpt2-xl."
+    license: https://huggingface.co/openai-community/gpt2-xl   # MIT, per the repo card
+    subject: [gpt2, language-model, huggingface]
+    source:
+      type: hf
+      repo: openai-community/gpt2-xl
+      repo_type: model
+      revision: main
