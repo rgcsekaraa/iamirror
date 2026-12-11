@@ -86,7 +86,7 @@ class Runner:
         st = self.state
         if not self.ia.dry_run:
             st.ensure_control_item()
-        lease = (self.deadline - time.time() + 1800) if self.deadline else 12 * 3600
+        lease = (self.deadline - time.time() + 900) if self.deadline else 12 * 3600
         st.acquire_lock(lease)
         try:
             st.load()

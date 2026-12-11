@@ -308,6 +308,19 @@ class T(unittest.TestCase):
         _, code = run(cfg(["/src/1000"]))
         self.assertEqual(code, 0)
 
+    def test_slow_ia_queue_does_not_fail_the_lock(self):
+        run(cfg(["/src/1000"]))                      # creates the control item
+        orig_patch = IA.patch_metadata
+        IA.patch_metadata = lambda *a, **k: None     # writes accepted but never applied
+        state.State.LOCK_CONFIRM_S = 0
+        try:
+            r, code = run(cfg(["/src/1000", "/src/2000"]))
+        finally:
+            IA.patch_metadata = orig_patch
+            state.State.LOCK_CONFIRM_S = 1800
+        self.assertEqual(code, 0)
+        self.assertEqual(r.stats["uploaded"], 1)
+
     def test_runtime_budget_stops_early_and_saves(self):
         s = new_session()
         r = Runner(cfg(["/src/1000", "/src/2000"]), IA(s, "k", "s"), s, 0.000001)

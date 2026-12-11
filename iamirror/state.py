@@ -121,9 +121,14 @@ class State:
         except ValueError:
             return None
 
+    # How long to wait for IA to apply our own lock write. IA's task queue can
+    # be backed up for many minutes; GitHub's concurrency group is the primary
+    # guarantee, so if the write is merely slow we continue rather than fail.
+    LOCK_CONFIRM_S = 1800
+
     def acquire_lock(self, lease_s: float) -> None:
         """Best-effort lease. IA has no compare-and-swap, so: write our id,
-        wait for the write to land, read back and make sure we won."""
+        wait for the write to land, read back and make sure nobody else won."""
         if self.ia.dry_run:
             return
         self.ia.wait_settled(self.item)
@@ -131,13 +136,24 @@ class State:
         if cur and cur[0] != self.run_id and cur[1] > time.time():
             raise LockHeld(f"another run ({cur[0]}) holds the lock until "
                            f"{datetime.fromtimestamp(cur[1], timezone.utc):%Y-%m-%d %H:%M}Z")
-        self._write_lock(f"{self.run_id}|{time.time() + lease_s:.0f}", exists=cur is not None)
-        self.ia.wait_settled(self.item, timeout=600)
-        time.sleep(5)
-        got = self._read_lock()
-        if not got or got[0] != self.run_id:
-            raise LockHeld(f"lost the lock race to {got[0] if got else 'unknown'}")
-        log.info("lock acquired (%s)", self.run_id)
+        self.lock_expiry = time.time() + lease_s
+        self._write_lock(f"{self.run_id}|{self.lock_expiry:.0f}", exists=cur is not None)
+        self.lock_written = True
+        deadline = time.time() + self.LOCK_CONFIRM_S
+        while True:
+            got = self._read_lock()
+            if got and got[0] == self.run_id:
+                log.info("lock acquired (%s)", self.run_id)
+                return
+            if got and got[1] > time.time():
+                raise LockHeld(f"lost the lock race to {got[0]}")
+            if time.time() >= deadline:
+                log.warning("IA has not applied the lock write after %ds (its task "
+                            "queue is busy); continuing without confirmation",
+                            self.LOCK_CONFIRM_S)
+                return
+            log.info("waiting for IA to apply the lock write")
+            time.sleep(20)
 
     def release_lock(self) -> None:
         if self.ia.dry_run:
@@ -147,6 +163,10 @@ class State:
             if cur and cur[0] == self.run_id:
                 self.ia.patch_metadata(self.item, [{"op": "remove", "path": f"/{LOCK_FIELD}"}])
                 log.info("lock released")
+            elif getattr(self, "lock_written", False):
+                log.warning("our lock write is still in IA's queue; it will expire "
+                            "on its own at %s", datetime.fromtimestamp(
+                                self.lock_expiry, timezone.utc).strftime("%H:%M UTC"))
         except Exception as e:
             log.warning("could not release lock (it expires on its own): %s", e)
 
