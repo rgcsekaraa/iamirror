@@ -247,6 +247,8 @@ class T(unittest.TestCase):
         self.assertEqual(stored("3500000"), blob(3500000))
         puts = [p for m, p in W.requests if m == "PUT" and "3500000" in p]
         self.assertEqual(len(puts), 4)      # 1 MiB parts: 3 full + 1 partial
+        gets = [p for m, p in W.requests if m == "GET" and p == "/src/3500000"]
+        self.assertEqual(len(gets), 4)      # a fresh ranged GET per part
 
     def test_unknown_length_uses_multipart(self):
         r, code = run(cfg(["/src/1500000/nolen"]))

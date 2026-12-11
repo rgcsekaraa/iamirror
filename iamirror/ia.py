@@ -21,6 +21,12 @@ log = logging.getLogger("iamirror")
 S3 = os.environ.get("IA_S3_URL", "https://s3.us.archive.org")
 API = os.environ.get("IA_API_URL", "https://archive.org")
 
+# (connect, read). urllib3 also applies the *connect* value to each socket
+# write while sending the body, so it must tolerate IA stalling mid-upload
+# when its queue is busy; 30 s made parts fail repeatedly in production.
+UPLOAD_TIMEOUT = (300, 900)
+PART_ATTEMPTS = 15
+
 IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,99}$")
 
 
@@ -150,7 +156,7 @@ class IA:
         self.wait_for_slot(item)
         http.request(self.sess, "PUT", self._url(item, key),
                      headers={**headers, "Content-Length": str(len(data))},
-                     body_factory=lambda: data)
+                     body_factory=lambda: data, timeout=UPLOAD_TIMEOUT)
 
     def put_stream(self, item: str, key: str, src: SourceStream, headers: dict,
                    attempts: int = 5) -> None:
@@ -169,7 +175,7 @@ class IA:
             return LengthStream(src)
 
         http.request(self.sess, "PUT", self._url(item, key), headers=headers,
-                     body_factory=body, attempts=attempts)
+                     body_factory=body, attempts=attempts, timeout=UPLOAD_TIMEOUT)
 
     def put_multipart(self, item: str, key: str, src: SourceStream, headers: dict,
                       part_size: int) -> None:
@@ -193,6 +199,8 @@ class IA:
         try:
             n = 0
             while True:
+                if n > 0:
+                    src.refresh()   # don't read from a connection left idle during the last part's upload
                 chunk = src.read_exact(part_size)
                 if not chunk and n > 0:
                     break
@@ -201,7 +209,8 @@ class IA:
                 r = http.request(self.sess, "PUT",
                                  f"{url}?partNumber={n}&uploadId={quote(upload_id)}",
                                  headers={**auth, "Content-Length": str(len(chunk))},
-                                 body_factory=lambda c=chunk: c)
+                                 body_factory=lambda c=chunk: c,
+                                 attempts=PART_ATTEMPTS, timeout=UPLOAD_TIMEOUT)
                 parts.append((n, r.headers.get("ETag", "")))
                 log.info("  part %d uploaded (%d MiB so far)", n, src.pos >> 20)
                 if len(chunk) < part_size:

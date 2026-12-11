@@ -72,6 +72,13 @@ class SourceStream:
         r.raw.decode_content = False
         self.resp = r
 
+    def refresh(self) -> None:
+        """Reopen at the current byte if the server supports Range. Used
+        between multipart parts: a connection that sat idle while a part was
+        uploading is often closed by the source's CDN. Not counted as a resume."""
+        if self.ranges_ok and self.pos and (self.size is None or self.pos < self.size):
+            self._open()
+
     def restart(self) -> None:
         """Start over from byte 0 (used when a whole single PUT must be retried)."""
         log.info("  restarting source from byte 0")
