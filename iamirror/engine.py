@@ -241,7 +241,7 @@ class Runner:
         corruption and items IA has removed ('darked') or that went missing."""
         st = self.state
         st.acquire_lock(3 * 3600)
-        bad = 0
+        bad = waiting = 0
         try:
             st.load()
             items: dict[str, dict] = {}
@@ -267,6 +267,10 @@ class Runner:
                     problem = f"size {live.get('size')} != {e['size']}"
                 elif e.get("md5") and live.get("md5") and live["md5"] != e["md5"]:
                     problem = f"md5 {live['md5']} != {e['md5']}"
+                if problem == "file missing" and self.ia.pending_tasks(it):
+                    log.info("%s/%s not listed yet: IA is still processing it", it, e["key"])
+                    waiting += 1
+                    continue
                 if problem:
                     bad += 1
                     log.error("BAD %s/%s: %s", it, e["key"], problem)
@@ -280,7 +284,7 @@ class Runner:
                 st.save()
             finally:
                 st.release_lock()
-        log.info("verify: %d problem(s)", bad)
+        log.info("verify: %d problem(s), %d still processing on IA", bad, waiting)
         return 1 if bad else 0
 
 

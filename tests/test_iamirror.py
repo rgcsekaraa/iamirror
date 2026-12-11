@@ -291,6 +291,19 @@ class T(unittest.TestCase):
         s = new_session()
         self.assertEqual(Runner(cfg(["/src/100000"]), IA(s, "k", "s"), s, None).verify(), 0)
 
+    def test_verify_leaves_files_still_processing_on_ia(self):
+        run(cfg(["/src/100000"]))
+        del W.items["test-data"]["files"]["100000"]        # not listed yet...
+        orig = IA.pending_tasks
+        IA.pending_tasks = lambda self, item: 3 if item == "test-data" else 0  # data item busy
+        try:
+            s = new_session()
+            code = Runner(cfg(["/src/100000"]), IA(s, "k", "s"), s, None).verify()
+        finally:
+            IA.pending_tasks = orig
+        self.assertEqual(code, 0)
+        self.assertEqual(next(iter(manifest()["files"].values()))["status"], "uploaded")
+
     def test_failed_source_counts_attempts_then_parks(self):
         c = cfg(["/src/10/missing"], max_attempts_per_file=2)
         run(c)
