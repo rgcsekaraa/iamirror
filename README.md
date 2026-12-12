@@ -24,6 +24,7 @@ python -m iamirror run jobs.yaml
 |---|---|
 | `run` | copy everything new or changed; skip what's already on IA |
 | `verify` | compare every file's size and MD5 with IA's; flag bad ones for re-upload |
+| `audit` | prove archived files equal the source's own published hashes (HF SHA-256 / git SHA-1, Drive MD5) by streaming them back from IA; read-only |
 | `status` | counts by status, plus every failed, pending or darked file |
 | `unlock` | clear the run lock after a crash (it also expires on its own) |
 

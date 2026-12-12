@@ -2,6 +2,7 @@
 
   python -m iamirror run    jobs.yaml [--job NAME] [--dry-run] [--max-runtime-min N]
   python -m iamirror verify jobs.yaml
+  python -m iamirror audit  jobs.yaml [--job NAME]   # compare with the source's own hashes
   python -m iamirror status jobs.yaml
   python -m iamirror unlock jobs.yaml        # clear a stuck lock after a crash
 """
@@ -24,7 +25,7 @@ from .state import LockHeld
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="iamirror")
-    p.add_argument("command", choices=["run", "verify", "status", "unlock"])
+    p.add_argument("command", choices=["run", "verify", "audit", "status", "unlock"])
     p.add_argument("config")
     p.add_argument("--job", help="run only this job")
     p.add_argument("--dry-run", action="store_true",
@@ -48,7 +49,7 @@ def main(argv=None) -> int:
     sess = new_session()
     ia = IA(sess, os.environ.get("IA_ACCESS"), os.environ.get("IA_SECRET"),
             dry_run=a.dry_run)
-    if not a.dry_run and a.command != "status" and not (ia.access and ia.secret):
+    if not a.dry_run and a.command not in ("status", "audit") and not (ia.access and ia.secret):
         print("set IA_ACCESS and IA_SECRET (keys from https://archive.org/account/s3.php)",
               file=sys.stderr)
         return 2
@@ -60,6 +61,8 @@ def main(argv=None) -> int:
             return runner.run(a.job)
         if a.command == "verify":
             return runner.verify()
+        if a.command == "audit":
+            return runner.audit(a.job)
         if a.command == "unlock":
             runner.state.force_unlock()
             print("lock cleared")

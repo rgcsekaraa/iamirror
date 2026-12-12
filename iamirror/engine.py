@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import posixpath
 import signal
 import time
+from urllib.parse import quote
 
 from . import http
-from .ia import IA, MultipartUnsupported, check_identifier
+from .ia import API, IA, MultipartUnsupported, check_identifier
 from .resolvers import SourceFile, resolve
 from .source import SourceStream
 from .state import State, now_iso
@@ -286,6 +288,89 @@ class Runner:
                 st.release_lock()
         log.info("verify: %d problem(s), %d still processing on IA", bad, waiting)
         return 1 if bad else 0
+
+    # -- audit ----------------------------------------------------------------
+    def audit(self, only_job: str | None = None) -> int:
+        """Prove the archived copies equal the source's own published hashes.
+
+        verify proves IA holds the bytes we streamed; audit closes the last gap
+        by checking IA's copy against the hash the *source* publishes:
+          HF LFS files   -> SHA-256 (streams the file back from IA, stores nothing)
+          HF small files -> git blob SHA-1 (also streamed back)
+          Drive files    -> Drive's MD5 vs IA's MD5 (no download needed)
+          plain URLs     -> no published hash; reported as not checkable
+        Read-only: takes no lock and changes no state."""
+        self.state.load()
+        ok = bad = skipped = 0
+        for job in self.cfg["jobs"]:
+            if only_job and job["name"] != only_job:
+                continue
+            current = {sf.id: sf for sf in resolve(self.sess, job["source"])}
+            for sid, e in sorted(self.state.data["files"].items()):
+                if e.get("job") != job["name"] or e.get("status") not in ("uploaded", "verified"):
+                    continue
+                label = f"{e['item']}/{e['key']}"
+                fp = e.get("fingerprint") or ""
+                sf = current.get(sid)
+                if sf and sf.fingerprint and sf.fingerprint != fp:
+                    log.warning("SKIP %s: source changed since it was archived", label)
+                    skipped += 1
+                    continue
+                kind = _hash_kind(sid, fp)
+                if kind is None:
+                    log.info("SKIP %s: source publishes no hash", label)
+                    skipped += 1
+                    continue
+                try:
+                    if kind == "md5":
+                        got = self.ia_files(e["item"]).get(e["key"], {}).get("md5")
+                    else:
+                        got = self._hash_from_ia(e["item"], e["key"], kind)
+                except Exception as ex:
+                    log.error("ERROR %s: %s", label, ex)
+                    bad += 1
+                    continue
+                if got == fp:
+                    ok += 1
+                    log.info("IDENTICAL %s (%s %s)", label, kind, fp)
+                else:
+                    bad += 1
+                    log.error("DIFFERENT %s: %s source %s, archive %s", label, kind, fp, got)
+        log.info("audit: %d identical, %d different/error, %d not checkable", ok, bad, skipped)
+        return 1 if bad else 0
+
+    def _hash_from_ia(self, item: str, key: str, kind: str) -> str:
+        src = SourceStream(self.sess, f"{API}/download/{item}/{quote(key)}")
+        log.info("  reading %s/%s back from IA (%s bytes)", item, key, src.size)
+        if src.size is None:
+            src.close()
+            raise RuntimeError("IA did not report a size")
+        h = hashlib.sha256() if kind == "sha256" else hashlib.sha1()
+        if kind == "gitsha1":
+            h.update(b"blob %d\0" % src.size)
+        try:
+            while True:
+                b = src.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+        finally:
+            src.close()
+        if src.pos != src.size:
+            raise RuntimeError(f"short read {src.pos}/{src.size}")
+        return h.hexdigest()
+
+
+def _hash_kind(sid: str, fp: str) -> str | None:
+    if not fp or any(c not in "0123456789abcdef" for c in fp.lower()):
+        return None
+    if len(fp) == 64:
+        return "sha256"
+    if len(fp) == 40 and sid.startswith("hf:"):
+        return "gitsha1"
+    if len(fp) == 32 and sid.startswith("gdrive:"):
+        return "md5"
+    return None
 
 
 def _source_label(src: dict) -> str:

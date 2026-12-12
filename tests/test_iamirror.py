@@ -343,6 +343,33 @@ class T(unittest.TestCase):
         self.assertEqual(r.stats["uploaded"], 0)
         self.assertIn("manifest.json", W.items[CTL]["files"])
 
+    def test_audit_hash_kinds(self):
+        from iamirror.engine import _hash_kind
+        self.assertEqual(_hash_kind("hf:model:r:f", "a" * 64), "sha256")
+        self.assertEqual(_hash_kind("hf:model:r:f", "a" * 40), "gitsha1")
+        self.assertEqual(_hash_kind("gdrive:x", "a" * 32), "md5")
+        self.assertIsNone(_hash_kind("url:x", '"etag"'))
+        self.assertIsNone(_hash_kind("url:x", "a" * 40))
+
+    def test_audit_streams_back_and_compares(self):
+        run(cfg(["/src/50000"]))
+        m = manifest()
+        e = next(iter(m["files"].values()))
+        e["fingerprint"] = hashlib.sha256(blob(50000)).hexdigest()   # pretend source published sha256
+        W.items[CTL]["files"]["manifest.json"] = json.dumps(m).encode()
+        s = new_session()
+        c = cfg(["/src/50000"])
+        r = Runner(c, IA(s, "k", "s"), s, None)
+        import iamirror.engine as eng
+        orig = eng.resolve
+        eng.resolve = lambda sess, src: []                          # source listing not needed
+        try:
+            self.assertEqual(r.audit(), 0)
+            W.items["test-data"]["files"]["50000"] = b"y" * 50000
+            self.assertEqual(r.audit(), 1)
+        finally:
+            eng.resolve = orig
+
     def test_license_required(self):
         c = cfg(["/src/1000"])
         del c["jobs"][0]["license"]

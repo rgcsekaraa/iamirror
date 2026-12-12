@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: run | verify | status | unlock
+        description: run | verify | audit | status | unlock
         default: run
 
 # Never two runs at once (the IA lock is the second line of defence).
