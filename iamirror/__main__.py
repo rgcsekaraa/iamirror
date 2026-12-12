@@ -36,7 +36,7 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)-5s %(message)s", datefmt="%H:%M:%S")
+                        format="%(asctime)s %(levelname)-5s %(threadName)-10s %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     with open(a.config) as f:
@@ -49,7 +49,7 @@ def main(argv=None) -> int:
     sess = new_session()
     ia = IA(sess, os.environ.get("IA_ACCESS"), os.environ.get("IA_SECRET"),
             dry_run=a.dry_run)
-    if not a.dry_run and a.command not in ("status", "audit") and not (ia.access and ia.secret):
+    if not a.dry_run and a.command != "status" and not (ia.access and ia.secret):
         print("set IA_ACCESS and IA_SECRET (keys from https://archive.org/account/s3.php)",
               file=sys.stderr)
         return 2
@@ -57,12 +57,14 @@ def main(argv=None) -> int:
                     a.max_runtime_min * 60 if a.max_runtime_min else None)
 
     try:
-        if a.command == "run":
-            return runner.run(a.job)
-        if a.command == "verify":
-            return runner.verify()
-        if a.command == "audit":
-            return runner.audit(a.job)
+        if a.command in ("run", "verify", "audit"):
+            code = {"run": lambda: runner.run(a.job), "verify": runner.verify,
+                    "audit": lambda: runner.audit(a.job)}[a.command]()
+            if runner.interrupted:
+                # state is saved; don't wait for in-flight upload threads
+                logging.shutdown()
+                os._exit(code or 1)
+            return code
         if a.command == "unlock":
             runner.state.force_unlock()
             print("lock cleared")

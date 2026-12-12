@@ -49,9 +49,12 @@ def meta_header_value(v: str) -> str:
 class IA:
     def __init__(self, sess: requests.Session, access: str | None, secret: str | None,
                  dry_run: bool = False):
-        self.sess = sess
         self.access, self.secret = access, secret
         self.dry_run = dry_run
+
+    @property
+    def sess(self) -> requests.Session:
+        return http.thread_session()
 
     @property
     def auth(self) -> dict:

@@ -13,6 +13,11 @@ defaults:
   max_item_gb: 0                 # e.g. 500 -> roll over to <item>-2, <item>-3 ...
   max_attempts_per_file: 5       # then the file is parked as 'failed'
   on_source_change: reupload     # or 'ignore'
+  workers: 4                     # files uploaded at the same time (IA rate-limits above ~4-6)
+  retry_delay_s: 120             # pause before retrying this run's failures once more
+  assumed_mibps: 2               # pessimistic IA speed: don't start what can't finish in time
+  post_run_checks: true          # after uploading: wait for IA, then verify + audit new files
+  settle_wait_min: 60            # max wait for IA to finish processing before those checks
 
 jobs:
   # Hugging Face: a whole repo (or a filtered part of it), pinned to one commit per run

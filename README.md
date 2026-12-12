@@ -22,9 +22,9 @@ python -m iamirror run jobs.yaml
 
 | Command | What it does |
 |---|---|
-| `run` | copy everything new or changed; skip what's already on IA |
-| `verify` | compare every file's size and MD5 with IA's; flag bad ones for re-upload |
-| `audit` | prove archived files equal the source's own published hashes (HF SHA-256 / git SHA-1, Drive MD5) by streaming them back from IA; read-only |
+| `run` | copy everything new or changed (several files at once), retry this run's failures, then verify + audit the new uploads |
+| `verify` | compare every file's size and MD5 with IA's, then audit anything not audited yet; bad files are re-uploaded by the next run |
+| `audit` | re-check every archived file against the source's own published hash (HF SHA-256 / git SHA-1, Drive MD5) by streaming it back from IA |
 | `status` | counts by status, plus every failed, pending or darked file |
 | `unlock` | clear the run lock after a crash (it also expires on its own) |
 
@@ -56,8 +56,11 @@ problems) shows up as a red run and GitHub emails you.
 | **Upstream file changes** | Each file has a fingerprint (HF blob/LFS hash, Drive MD5, URL ETag/Last-Modified). Changed → re-uploaded; IA keeps the old copy in the item's `history/`. HF repos are pinned to one commit per run. |
 | **Files that keep failing** | Attempts are counted across runs; after `max_attempts_per_file` the file is parked (shown by `status`) instead of retried forever. A source change un-parks it. |
 | **Very large items** | `max_item_gb` rolls over to `<item>-2`, `<item>-3`, … |
+| **Slow uploads** | `workers` files upload in parallel within one run (default 4). Above ~4-6 IA starts rate-limiting the account, which the limiter above handles. |
+| **Transient failures** | Every request retries; at the end of a run its failed files get one more pass after `retry_delay_s`; anything still failing is retried by later runs, up to `max_attempts_per_file`. |
+| **Proving the copy is exact** | After uploading, a run waits for IA to finish processing, verifies the new files (size + MD5 vs IA) and audits them against the source's own hash (HF SHA-256/git SHA-1, Drive MD5). Mismatches are re-uploaded automatically. Plain URLs publish no hash, so they get verify only. |
 | **Interrupted runs** | Checkpoints the manifest every 5 minutes and on SIGTERM / Ctrl-C; whatever is lost is re-adopted from IA's file list. |
-| **Runtime limits** | `--max-runtime-min` stops starting new files; the next run continues. |
+| **Runtime limits** | `--max-runtime-min` stops starting new work, and a transfer isn't started unless it would finish in time at `assumed_mibps`; the next run continues. |
 | **IA removes an item ("darked")** | `verify` reports it and marks its files `darked`. Re-uploading won't help; keep a second copy elsewhere if it matters. |
 | **Content rights** | Every job needs a `license` URL, which is set as the item's `licenseurl`. Only mirror what you may redistribute: IA items are public. |
 

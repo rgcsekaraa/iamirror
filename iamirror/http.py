@@ -6,6 +6,7 @@ from __future__ import annotations
 import email.utils
 import logging
 import random
+import threading
 import time
 
 import requests
@@ -29,6 +30,17 @@ class HTTPFailure(Exception):
 def new_session() -> requests.Session:
     s = requests.Session()
     s.headers["User-Agent"] = f"iamirror/{__version__}"
+    return s
+
+
+_local = threading.local()
+
+
+def thread_session() -> requests.Session:
+    """requests.Session is not thread-safe: one per worker thread."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = new_session()
     return s
 
 

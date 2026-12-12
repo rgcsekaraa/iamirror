@@ -6,7 +6,9 @@ import hashlib
 import logging
 import posixpath
 import signal
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import quote
 
 from . import http
@@ -28,6 +30,11 @@ DEFAULTS = {
     "max_item_gb": 0,                # 0 = no sharding; else roll over to item-2, item-3...
     "max_attempts_per_file": 5,      # across runs, then the file is parked as 'failed'
     "on_source_change": "reupload",  # or 'ignore'
+    "workers": 4,                    # files uploaded at the same time
+    "retry_delay_s": 120,            # pause before the end-of-run retry pass
+    "assumed_mibps": 2,              # pessimistic IA speed: don't start what can't finish
+    "post_run_checks": True,         # verify + audit new uploads at the end of each run
+    "settle_wait_min": 60,           # max wait for IA to finish processing before checks
 }
 
 
@@ -43,7 +50,6 @@ class Runner:
     def __init__(self, cfg: dict, ia: IA, sess, max_runtime_s: float | None):
         self.cfg = cfg
         self.ia = ia
-        self.sess = sess
         self.deadline = time.time() + max_runtime_s if max_runtime_s else None
         self.defaults = {**DEFAULTS, **(cfg.get("defaults") or {})}
         ctl = check_identifier(cfg["control_item"])
@@ -51,20 +57,81 @@ class Runner:
             "mediatype": "data", "collection": self.defaults["collection"],
             "title": f"iamirror control item ({ctl})",
             "description": "State for an iamirror pipeline. Do not edit by hand."})
-        self.stats = {"uploaded": 0, "skipped": 0, "adopted": 0, "failed": 0, "parked": 0}
+        self.stats = {"uploaded": 0, "skipped": 0, "adopted": 0, "failed": 0,
+                      "parked": 0, "retried_ok": 0, "deferred": 0}
         self._files_cache: dict[str, dict] = {}
+        self._mu = threading.Lock()
+        self.stopping = threading.Event()
+        self.interrupted = False
+        self.uploaded_now: set[str] = set()      # manifest ids uploaded by this run
+        self.started = now_iso()
+
+    @property
+    def sess(self):
+        return http.thread_session()
+
+    def inc(self, key: str, n: int = 1) -> None:
+        with self._mu:
+            self.stats[key] += n
 
     # -- helpers ----------------------------------------------------------
     def opt(self, job: dict, key: str):
         return job.get(key, self.defaults[key])
 
     def time_left(self) -> bool:
-        return self.deadline is None or time.time() < self.deadline
+        return not self.stopping.is_set() and (self.deadline is None or time.time() < self.deadline)
+
+    def fits(self, size: int | None, job: dict | None = None) -> bool:
+        """Would a transfer of `size` bytes finish before the deadline at a
+        pessimistic speed? Avoids starting a 6 GB upload minutes before GitHub
+        kills the runner."""
+        if not self.time_left():
+            return False
+        if self.deadline is None or not size:
+            return True
+        mibps = float((job or {}).get("assumed_mibps", self.defaults["assumed_mibps"]))
+        return time.time() + size / (mibps * MiB) < self.deadline
 
     def ia_files(self, item: str, refresh: bool = False) -> dict:
-        if refresh or item not in self._files_cache:
-            self._files_cache[item] = self.ia.files(item)
-        return self._files_cache[item]
+        with self._mu:
+            cached = None if refresh else self._files_cache.get(item)
+        if cached is None:
+            cached = self.ia.files(item)
+            with self._mu:
+                self._files_cache[item] = cached
+        return cached
+
+    def forget_files(self, item: str) -> None:
+        with self._mu:
+            self._files_cache.pop(item, None)
+
+    def pool(self, job: dict | None = None) -> ThreadPoolExecutor:
+        n = max(1, int((job or {}).get("workers", self.defaults["workers"])))
+        return ThreadPoolExecutor(max_workers=n, thread_name_prefix="w")
+
+    def run_pool(self, job, fn, items, checkpoint_s: float = 300) -> None:
+        ex = self.pool(job)
+        try:
+            self.drain({ex.submit(fn, x) for x in items}, checkpoint_s)
+        finally:
+            # on interruption don't wait for in-flight uploads: their files stay
+            # un-recorded and the next run redoes or adopts them
+            ex.shutdown(wait=not self.stopping.is_set(), cancel_futures=True)
+
+    def drain(self, futures: set, checkpoint_s: float = 300) -> None:
+        """Wait for worker futures, checkpointing the manifest as they finish.
+        Ctrl-C / SIGTERM arrive in this (main) thread."""
+        try:
+            while futures:
+                done, futures = wait(futures, timeout=30, return_when=FIRST_COMPLETED)
+                for f in done:
+                    f.result()             # surface unexpected errors
+                self.state.maybe_checkpoint(every_s=checkpoint_s)
+        except BaseException:
+            self.stopping.set()
+            for f in futures:
+                f.cancel()
+            raise
 
     def pick_item(self, job: dict, sf: SourceFile) -> str:
         base = check_identifier(job["item"])
@@ -72,9 +139,10 @@ class Runner:
         if not limit:
             return base
         used: dict[str, int] = {}
-        for e in self.state.data["files"].values():
-            if e.get("job") == job["name"] and e.get("status") in ("uploaded", "verified"):
-                used[e["item"]] = used.get(e["item"], 0) + int(e.get("size") or 0)
+        with self.state.mutex:
+            for e in self.state.data["files"].values():
+                if e.get("job") == job["name"] and e.get("status") in ("uploaded", "verified"):
+                    used[e["item"]] = used.get(e["item"], 0) + int(e.get("size") or 0)
         n = 1
         while True:
             item = base if n == 1 else f"{base}-{n}"
@@ -90,6 +158,7 @@ class Runner:
             st.ensure_control_item()
         lease = (self.deadline - time.time() + 900) if self.deadline else 12 * 3600
         st.acquire_lock(lease)
+        check_bad = 0
         try:
             st.load()
             for job in self.cfg["jobs"]:
@@ -99,15 +168,25 @@ class Runner:
                     log.info("runtime budget used; stopping (next run continues)")
                     break
                 self.run_job(job)
+            st.save()
+            if (self.uploaded_now and not self.ia.dry_run and self.time_left()
+                    and self.defaults["post_run_checks"]):
+                check_bad = self.post_run_checks()
         except (Stop, KeyboardInterrupt) as e:
+            self.interrupted = True
+            self.stopping.set()
             log.warning("interrupted (%s); saving progress", e)
         finally:
             try:
                 st.save()
             finally:
                 st.release_lock()
+        failed = sum(1 for e in st.data["files"].values() if e.get("status") == "failed"
+                     and e.get("job") in {j["name"] for j in self.cfg["jobs"]}
+                     and e.get("updated", "") >= self.started)
+        self.stats["failed"] = failed
         log.info("done: %s", self.stats)
-        return 1 if self.stats["failed"] else 0
+        return 1 if (failed or check_bad) else 0
 
     def run_job(self, job: dict) -> None:
         name = job["name"]
@@ -116,13 +195,65 @@ class Runner:
                              "license that lets you redistribute these files)")
         log.info("== job %s", name)
         files = resolve(self.sess, job["source"])
-        log.info("%d file(s) from source", len(files))
-        for sf in files:
+        log.info("%d file(s) from source; %d at a time", len(files),
+                 int(self.opt(job, "workers")))
+        ckpt = float(job.get("checkpoint_s", 300))
+        failed: list[SourceFile] = []
+
+        def work(sf: SourceFile) -> None:
             if not self.time_left():
-                log.info("runtime budget used; stopping (next run continues)")
                 return
-            self.copy_one(job, sf)
-            self.state.maybe_checkpoint(every_s=float(job.get("checkpoint_s", 300)))
+            try:
+                outcome = self.copy_one(job, sf)
+            except Exception as e:           # e.g. IA metadata unreachable
+                log.error("   failed %s: %s: %s", sf.path, e.__class__.__name__, e)
+                self.state.set(sf.id, job=job["name"], status="failed",
+                               error=f"{e.__class__.__name__}: {e}"[:500],
+                               attempts=int((self.state.entry(sf.id) or {}).get("attempts", 0)) + 1)
+                outcome = "failed"
+            if outcome == "failed":
+                with self._mu:
+                    failed.append(sf)
+
+        self.run_pool(job, work, files, ckpt)
+
+        # end-of-run retry: transient IA trouble often clears within minutes
+        if failed and self.time_left():
+            delay = float(self.opt(job, "retry_delay_s"))
+            log.info("retrying %d failed file(s) in %ds", len(failed), delay)
+            time.sleep(delay)
+            retry, failed[:] = list(failed), []
+            self.run_pool(job, work, retry, ckpt)
+            self.inc("retried_ok", len(retry) - len(failed))
+
+    # -- checks after a run -------------------------------------------------------
+    def post_run_checks(self) -> int:
+        """Wait for IA to finish processing this run's uploads, then verify
+        them (size + MD5 vs IA) and audit them (vs the source's own hash)."""
+        st = self.state
+        with st.mutex:
+            items = sorted({st.data["files"][sid]["item"] for sid in self.uploaded_now})
+        budget = float(self.defaults["settle_wait_min"]) * 60
+        if self.deadline:
+            budget = min(budget, max(0, self.deadline - time.time()))
+        log.info("== checking %d new upload(s): waiting up to %d min for IA to "
+                 "finish processing", len(self.uploaded_now), budget // 60)
+        end = time.time() + budget
+        for it in items:
+            self.ia.wait_settled(it, timeout=max(0, end - time.time()))
+            self.forget_files(it)
+        bad, waiting = self._verify_entries(self.uploaded_now)
+        bad += self._audit_entries(self._unaudited())
+        if waiting:
+            log.info("%d file(s) still processing on IA; the next run or Sunday's "
+                     "verify will check them", waiting)
+        return bad
+
+    def _unaudited(self) -> list[str]:
+        with self.state.mutex:
+            return [sid for sid, e in sorted(self.state.data["files"].items())
+                    if e.get("status") == "verified" and not e.get("audited_at")
+                    and not e.get("audit_skip")]
 
     # -- one file ---------------------------------------------------------------
     def copy_one(self, job: dict, sf: SourceFile) -> None:
@@ -140,11 +271,11 @@ class Runner:
 
         status = prev.get("status")
         if status == "darked" and not changed:
-            self.stats["parked"] += 1
-            return
+            self.inc("parked")
+            return "parked"
         if status == "failed" and int(prev.get("attempts", 0)) >= self.opt(job, "max_attempts_per_file") and not changed:
-            self.stats["parked"] += 1
-            return
+            self.inc("parked")
+            return "parked"
 
         # ground truth: what IA actually holds right now
         live = self.ia_files(item).get(key)
@@ -152,35 +283,39 @@ class Runner:
             live_size = int(live.get("size", -1))
             size_ok = sf.size is None or live_size == sf.size
             if status in ("uploaded", "verified") and size_ok:
-                self.stats["skipped"] += 1
-                return
+                self.inc("skipped")
+                return "skipped"
             if size_ok and status not in ("uploaded", "pending"):
                 # the file is on IA but the manifest lost the record (stale or
                 # interrupted save): adopt it instead of re-uploading
                 st.set(sf.id, job=job["name"], item=item, key=key, size=live_size,
                        md5=live.get("md5"), fingerprint=sf.fingerprint,
                        source_url=sf.url, status="uploaded", adopted=True)
-                self.stats["adopted"] += 1
+                self.inc("adopted")
                 log.info("adopted %s/%s (already on IA)", item, key)
-                return
+                return "adopted"
         if status == "uploaded" and not live and not changed:
             # manifest says done but IA doesn't list it: maybe still in IA's queue
             if self.ia.pending_tasks(item):
                 log.info("%s/%s still processing on IA; leaving it", item, key)
-                self.stats["skipped"] += 1
-                return
+                self.inc("skipped")
+                return "skipped"
             log.warning("%s/%s missing on IA; re-uploading", item, key)
 
-        self.upload(job, sf, item, key, prev)
+        if not self.fits(sf.size, job):
+            log.info("defer %s/%s: would not finish before the time limit", item, key)
+            self.inc("deferred")
+            return "deferred"
+        return self.upload(job, sf, item, key, prev)
 
-    def upload(self, job, sf: SourceFile, item: str, key: str, prev: dict) -> None:
+    def upload(self, job, sf: SourceFile, item: str, key: str, prev: dict) -> str:
         st = self.state
         attempts = int(prev.get("attempts", 0)) + 1
         log.info("-> %s/%s (%s)", item, key,
                  f"{sf.size / MiB:.1f} MiB" if sf.size is not None else "size unknown")
         if self.ia.dry_run:
-            self.stats["uploaded"] += 1
-            return
+            self.inc("uploaded")
+            return "uploaded"
         meta = {"mediatype": self.opt(job, "mediatype"),
                 "collection": self.opt(job, "collection"),
                 "title": job.get("title") or job["name"],
@@ -217,10 +352,14 @@ class Runner:
                 raise RuntimeError(f"short read: {src.pos}/{src.size} bytes")
             st.set(sf.id, job=job["name"], item=item, key=key, size=src.pos,
                    md5=src.md5_hex, fingerprint=sf.fingerprint, source_url=sf.url,
-                   status="uploaded", attempts=0, error=None, uploaded_at=now_iso())
-            self._files_cache.pop(item, None)
-            self.stats["uploaded"] += 1
-            log.info("   ok (%d bytes, md5 %s)", src.pos, src.md5_hex)
+                   status="uploaded", attempts=0, error=None, uploaded_at=now_iso(),
+                   audited_at=None, audit=None, audit_skip=None)
+            self.forget_files(item)
+            with self._mu:
+                self.uploaded_now.add(sf.id)
+            self.inc("uploaded")
+            log.info("   ok %s (%d bytes, md5 %s)", key, src.pos, src.md5_hex)
+            return "uploaded"
         except (Stop, KeyboardInterrupt):
             raise
         except Exception as e:
@@ -228,116 +367,154 @@ class Runner:
             body = getattr(e, "body", "")
             if body:
                 msg += f" | {body[:200]}"
-            log.error("   failed: %s", msg)
+            log.error("   failed %s: %s", key, msg)
             st.set(sf.id, job=job["name"], item=item, key=key, size=sf.size,
                    fingerprint=sf.fingerprint, source_url=sf.url, status="failed",
                    attempts=attempts, error=msg[:500])
-            self.stats["failed"] += 1
+            return "failed"
         finally:
             if src:
                 src.close()
 
     # -- verify ---------------------------------------------------------------
     def verify(self) -> int:
-        """Compare every manifest entry with IA's own size/MD5. Detects silent
-        corruption and items IA has removed ('darked') or that went missing."""
+        """Compare every manifest entry with IA's own size/MD5, then audit any
+        file not audited yet. Detects silent corruption and items IA has
+        removed ('darked') or that went missing."""
+        return self._locked(self._verify_then_audit)
+
+    def audit(self, only_job: str | None = None) -> int:
+        """Re-audit every archived file against the source's published hash."""
+        def go():
+            with self.state.mutex:
+                sids = [sid for sid, e in sorted(self.state.data["files"].items())
+                        if e.get("status") in ("uploaded", "verified")
+                        and (not only_job or e.get("job") == only_job)]
+            return self._audit_entries(sids)
+        return self._locked(go)
+
+    def _locked(self, fn) -> int:
+        signal.signal(signal.SIGTERM, _sigterm)
         st = self.state
-        st.acquire_lock(3 * 3600)
-        bad = waiting = 0
+        lease = (self.deadline - time.time() + 900) if self.deadline else 6 * 3600
+        st.acquire_lock(lease)
+        bad = 0
         try:
             st.load()
-            items: dict[str, dict] = {}
-            for sid, e in sorted(st.data["files"].items()):
-                if e.get("status") not in ("uploaded", "verified"):
-                    continue
-                it = e["item"]
-                if it not in items:
-                    md = self.ia.metadata(it)
-                    items[it] = md
-                    if md.get("is_dark"):
-                        log.error("ITEM DARKED (taken down): %s", it)
-                    elif not md.get("metadata"):
-                        log.error("ITEM MISSING: %s", it)
-                md = items[it]
-                live = {f["name"]: f for f in md.get("files", [])}.get(e["key"])
-                problem = None
-                if md.get("is_dark"):
-                    problem = "item darked"
-                elif not live:
-                    problem = "file missing"
-                elif e.get("size") is not None and int(live.get("size", -1)) != int(e["size"]):
-                    problem = f"size {live.get('size')} != {e['size']}"
-                elif e.get("md5") and live.get("md5") and live["md5"] != e["md5"]:
-                    problem = f"md5 {live['md5']} != {e['md5']}"
-                if problem == "file missing" and self.ia.pending_tasks(it):
-                    log.info("%s/%s not listed yet: IA is still processing it", it, e["key"])
-                    waiting += 1
-                    continue
-                if problem:
-                    bad += 1
-                    log.error("BAD %s/%s: %s", it, e["key"], problem)
-                    # darked items can't be fixed by re-uploading; everything else can
-                    st.set(sid, status="darked" if problem == "item darked" else "pending",
-                           error=f"verify: {problem}", attempts=0)
-                elif e.get("status") != "verified":
-                    st.set(sid, status="verified", verified_at=now_iso())
+            bad = fn()
+        except (Stop, KeyboardInterrupt) as e:
+            self.interrupted = True
+            self.stopping.set()
+            log.warning("interrupted (%s); saving progress", e)
         finally:
             try:
                 st.save()
             finally:
                 st.release_lock()
-        log.info("verify: %d problem(s), %d still processing on IA", bad, waiting)
         return 1 if bad else 0
 
-    # -- audit ----------------------------------------------------------------
-    def audit(self, only_job: str | None = None) -> int:
-        """Prove the archived copies equal the source's own published hashes.
+    def _verify_then_audit(self) -> int:
+        with self.state.mutex:
+            sids = list(self.state.data["files"])
+        bad, _ = self._verify_entries(sids)
+        return bad + self._audit_entries(self._unaudited())
 
-        verify proves IA holds the bytes we streamed; audit closes the last gap
-        by checking IA's copy against the hash the *source* publishes:
+    def _verify_entries(self, sids) -> tuple[int, int]:
+        st = self.state
+        bad = waiting = good = 0
+        items: dict[str, dict] = {}
+        for sid in sorted(sids):
+            e = st.entry(sid)
+            if not e or e.get("status") not in ("uploaded", "verified"):
+                continue
+            it = e["item"]
+            if it not in items:
+                md = self.ia.metadata(it)
+                items[it] = md
+                if md.get("is_dark"):
+                    log.error("ITEM DARKED (taken down): %s", it)
+                elif not md.get("metadata"):
+                    log.error("ITEM MISSING: %s", it)
+            md = items[it]
+            live = {f["name"]: f for f in md.get("files", [])}.get(e["key"])
+            problem = None
+            if md.get("is_dark"):
+                problem = "item darked"
+            elif not live:
+                problem = "file missing"
+            elif e.get("size") is not None and int(live.get("size", -1)) != int(e["size"]):
+                problem = f"size {live.get('size')} != {e['size']}"
+            elif e.get("md5") and live.get("md5") and live["md5"] != e["md5"]:
+                problem = f"md5 {live['md5']} != {e['md5']}"
+            if problem == "file missing" and self.ia.pending_tasks(it):
+                log.info("%s/%s not listed yet: IA is still processing it", it, e["key"])
+                waiting += 1
+                continue
+            if problem:
+                bad += 1
+                log.error("BAD %s/%s: %s", it, e["key"], problem)
+                # darked items can't be fixed by re-uploading; everything else can
+                st.set(sid, status="darked" if problem == "item darked" else "pending",
+                       error=f"verify: {problem}", attempts=0)
+            else:
+                good += 1
+                if e.get("status") != "verified":
+                    st.set(sid, status="verified", verified_at=now_iso())
+        log.info("verify: %d ok, %d problem(s), %d still processing on IA", good, bad, waiting)
+        return bad, waiting
+
+    def _audit_entries(self, sids) -> int:
+        """Check IA's copies against the hash each source publishes:
           HF LFS files   -> SHA-256 (streams the file back from IA, stores nothing)
           HF small files -> git blob SHA-1 (also streamed back)
           Drive files    -> Drive's MD5 vs IA's MD5 (no download needed)
-          plain URLs     -> no published hash; reported as not checkable
-        Read-only: takes no lock and changes no state."""
-        self.state.load()
-        ok = bad = skipped = 0
-        for job in self.cfg["jobs"]:
-            if only_job and job["name"] != only_job:
-                continue
-            current = {sf.id: sf for sf in resolve(self.sess, job["source"])}
-            for sid, e in sorted(self.state.data["files"].items()):
-                if e.get("job") != job["name"] or e.get("status") not in ("uploaded", "verified"):
-                    continue
-                label = f"{e['item']}/{e['key']}"
-                fp = e.get("fingerprint") or ""
-                sf = current.get(sid)
-                if sf and sf.fingerprint and sf.fingerprint != fp:
-                    log.warning("SKIP %s: source changed since it was archived", label)
-                    skipped += 1
-                    continue
-                kind = _hash_kind(sid, fp)
-                if kind is None:
-                    log.info("SKIP %s: source publishes no hash", label)
-                    skipped += 1
-                    continue
-                try:
-                    if kind == "md5":
-                        got = self.ia_files(e["item"]).get(e["key"], {}).get("md5")
-                    else:
-                        got = self._hash_from_ia(e["item"], e["key"], kind)
-                except Exception as ex:
-                    log.error("ERROR %s: %s", label, ex)
-                    bad += 1
-                    continue
-                if got == fp:
-                    ok += 1
-                    log.info("IDENTICAL %s (%s %s)", label, kind, fp)
+          plain URLs     -> no published hash; marked not checkable
+        A mismatch marks the file 'pending' so the next run re-uploads it."""
+        st = self.state
+        counts = {"identical": 0, "different": 0, "unchecked": 0, "deferred": 0}
+
+        def one(sid: str) -> None:
+            e = st.entry(sid)
+            label = f"{e['item']}/{e['key']}"
+            fp = e.get("fingerprint") or ""
+            kind = _hash_kind(sid, fp)
+            if kind is None:
+                st.set(sid, audit_skip="source publishes no hash")
+                with self._mu:
+                    counts["unchecked"] += 1
+                return
+            if kind != "md5" and not self.fits(int(e.get("size") or 0)):
+                with self._mu:
+                    counts["deferred"] += 1
+                return
+            try:
+                if kind == "md5":
+                    got = self.ia_files(e["item"]).get(e["key"], {}).get("md5")
                 else:
-                    bad += 1
-                    log.error("DIFFERENT %s: %s source %s, archive %s", label, kind, fp, got)
-        log.info("audit: %d identical, %d different/error, %d not checkable", ok, bad, skipped)
-        return 1 if bad else 0
+                    got = self._hash_from_ia(e["item"], e["key"], kind)
+            except Exception as ex:          # network trouble: try again next time
+                log.error("audit error %s: %s", label, ex)
+                with self._mu:
+                    counts["deferred"] += 1
+                return
+            if got == fp:
+                st.set(sid, audited_at=now_iso(), audit=f"{kind}:{fp}")
+                log.info("IDENTICAL %s (%s %s)", label, kind, fp)
+                with self._mu:
+                    counts["identical"] += 1
+            else:
+                log.error("DIFFERENT %s: %s source %s, archive %s", label, kind, fp, got)
+                st.set(sid, status="pending", attempts=0,
+                       error=f"audit: {kind} {got} != source {fp}")
+                with self._mu:
+                    counts["different"] += 1
+
+        if sids:
+            log.info("== auditing %d file(s) against their source hashes", len(sids))
+            self.run_pool(None, one, sids)
+            log.info("audit: %(identical)d identical, %(different)d different, "
+                     "%(unchecked)d not checkable, %(deferred)d left for later", counts)
+        return counts["different"]
 
     def _hash_from_ia(self, item: str, key: str, kind: str) -> str:
         src = SourceStream(self.sess, f"{API}/download/{item}/{quote(key)}")

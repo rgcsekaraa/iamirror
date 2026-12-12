@@ -2,8 +2,8 @@ name: mirror
 
 on:
   schedule:
-    - cron: "17 */6 * * *"     # every 6 hours: copy anything new
-    - cron: "41 3 * * 0"       # Sundays: verify everything against IA checksums
+    - cron: "23 */6 * * *"     # every 6 hours: copy new files, retry failures, check new uploads
+    - cron: "47 3 * * 0"       # Sundays: verify everything + audit anything not yet audited
   workflow_dispatch:
     inputs:
       command:
@@ -39,7 +39,7 @@ jobs:
           fi
           CMD="${{ github.event.inputs.command }}"
           if [ -z "$CMD" ]; then
-            if [ "${{ github.event.schedule }}" = "41 3 * * 0" ]; then CMD=verify; else CMD=run; fi
+            if [ "${{ github.event.schedule }}" = "47 3 * * 0" ]; then CMD=verify; else CMD=run; fi
           fi
           # stop starting new files after 330 min, leaving time to save state
           python -m iamirror "$CMD" jobs.yaml --max-runtime-min 330

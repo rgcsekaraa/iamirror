@@ -8,7 +8,10 @@ import json
 import os
 import re
 import threading
+import time
 import unittest
+
+REAL_SLEEP = time.sleep          # tests disable time.sleep for the code under test
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -30,7 +33,11 @@ class World:
         self.over_limit = 0        # next N check_limit calls say over limit
         self.multipart_enabled = True
         self.drop_once = set()     # source paths that drop the connection once
+        self.fail_once = set()     # source paths that 404 once
         self.requests = []
+        self.active = 0
+        self.max_active = 0
+        self.mu = threading.Lock()
 
 
 W = World()
@@ -74,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {})
             return self._send(200, {"metadata": it["meta"], "files": [
                 {"name": k, "size": str(len(v)), "md5": hashlib.md5(v).hexdigest()}
-                for k, v in it["files"].items()], "is_dark": it.get("dark", False)})
+                for k, v in list(it["files"].items())], "is_dark": it.get("dark", False)})
         if u.path.startswith("/api/download/"):
             _, _, _, item, key = u.path.split("/", 4)
             data = W.items.get(item, {}).get("files", {}).get(unquote(key))
@@ -105,6 +112,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, b"<Error><Code>SlowDown</Code></Error>", {"Retry-After": "0"})
         _, _, item, key = u.path.split("/", 3)
         key = unquote(key)
+        if item == "test-data":
+            with W.mu:
+                W.active += 1
+                W.max_active = max(W.max_active, W.active)
+            REAL_SLEEP(0.05)
+            with W.mu:
+                W.active -= 1
         if "uploadId" in q:
             W.multipart[q["uploadId"][0]]["parts"][int(q["partNumber"][0])] = body
             return self._send(200, headers={"ETag": f'"{hashlib.md5(body).hexdigest()}"'})
@@ -157,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
     def source(self, path):
         size, _ = self.src_info(path)
         if "missing" in path:
+            return self._send(404)
+        if path in W.fail_once:
+            W.fail_once.discard(path)
             return self._send(404)
         data = blob(size)
         start = 0
@@ -230,7 +247,7 @@ class T(unittest.TestCase):
         self.assertEqual(stored("300000"), blob(300000))
         e = next(iter(manifest()["files"].values()))
         self.assertEqual(e["md5"], hashlib.md5(blob(300000)).hexdigest())
-        self.assertEqual(e["status"], "uploaded")
+        self.assertEqual(e["status"], "verified")           # checked at the end of the run
 
     def test_slowdown_503_retries_and_restarts_source(self):
         W.fail_put_503 = 2
@@ -302,7 +319,7 @@ class T(unittest.TestCase):
         finally:
             IA.pending_tasks = orig
         self.assertEqual(code, 0)
-        self.assertEqual(next(iter(manifest()["files"].values()))["status"], "uploaded")
+        self.assertNotEqual(next(iter(manifest()["files"].values()))["status"], "pending")
 
     def test_failed_source_counts_attempts_then_parks(self):
         c = cfg(["/src/10/missing"], max_attempts_per_file=2)
@@ -369,6 +386,38 @@ class T(unittest.TestCase):
             self.assertEqual(r.audit(), 1)
         finally:
             eng.resolve = orig
+
+    def test_parallel_uploads_of_different_files(self):
+        urls = [f"/src/{20000 + i}" for i in range(8)]
+        r, code = run(cfg(urls, workers=4))
+        self.assertEqual(code, 0)
+        for u in urls:
+            self.assertEqual(stored(u.split("/")[-1]), blob(int(u.split("/")[-1])))
+        self.assertGreater(W.max_active, 1)                 # really concurrent
+        self.assertLessEqual(W.max_active, 4)               # but capped
+        self.assertEqual(len(manifest()["files"]), 8)
+        self.assertTrue(all(e["status"] == "verified" for e in manifest()["files"].values()))
+
+    def test_end_of_run_retry_recovers_a_failed_file(self):
+        W.fail_once.add("/src/7000/flaky")
+        r, code = run(cfg(["/src/7000/flaky", "/src/8000"], retry_delay_s=0))
+        self.assertEqual(code, 0)
+        self.assertEqual(r.stats["retried_ok"], 1)
+        self.assertEqual(stored("flaky"), blob(7000))
+
+    def test_defers_files_that_cannot_finish_in_time(self):
+        s = new_session()
+        c = cfg(["/src/3000000"], assumed_mibps=0.001)     # would need ~50 min
+        r = Runner(c, IA(s, "k", "s"), s, 600)              # 10 min budget
+        self.assertEqual(r.run(), 0)
+        self.assertEqual(r.stats["deferred"], 1)
+        self.assertNotIn("test-data", W.items)
+
+    def test_post_run_checks_record_audit_outcome(self):
+        run(cfg(["/src/4000"]))
+        e = next(iter(manifest()["files"].values()))
+        self.assertEqual(e["status"], "verified")
+        self.assertEqual(e["audit_skip"], "source publishes no hash")   # plain URL: ETag only
 
     def test_license_required(self):
         c = cfg(["/src/1000"])

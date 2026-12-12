@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -46,6 +47,7 @@ class State:
         self.data: dict = {"version": 1, "generation": 0, "files": {}}
         self.dirty = False
         self.last_save = time.time()
+        self.mutex = threading.RLock()     # upload workers share this state
         self.run_id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
     # -- manifest -----------------------------------------------------------
@@ -72,24 +74,32 @@ class State:
                  len(self.data["files"]))
 
     def entry(self, sid: str) -> dict | None:
-        return self.data["files"].get(sid)
+        with self.mutex:
+            e = self.data["files"].get(sid)
+            return dict(e) if e is not None else None
 
     def set(self, sid: str, **fields) -> None:
-        e = self.data["files"].setdefault(sid, {})
-        e.update(fields)
-        e["updated"] = now_iso()
-        self.dirty = True
+        with self.mutex:
+            e = self.data["files"].setdefault(sid, {})
+            e.update(fields)
+            e["updated"] = now_iso()
+            self.dirty = True
 
     def save(self, force: bool = False) -> None:
-        if not (self.dirty or force):
-            return
-        self.data["generation"] = int(self.data.get("generation", 0)) + 1
-        self.data["updated"] = now_iso()
-        self.data["run_id"] = self.run_id
-        body = json.dumps(self.data, indent=1, sort_keys=True).encode()
-        self.ia.put_bytes(self.item, MANIFEST, body,
-                          self.ia.item_headers(self.control_meta))
-        self.dirty = False
+        with self.mutex:
+            if not (self.dirty or force):
+                return
+            self.data["generation"] = int(self.data.get("generation", 0)) + 1
+            self.data["updated"] = now_iso()
+            self.data["run_id"] = self.run_id
+            body = json.dumps(self.data, indent=1, sort_keys=True).encode()
+            self.dirty = False
+        try:
+            self.ia.put_bytes(self.item, MANIFEST, body,
+                              self.ia.item_headers(self.control_meta))
+        except BaseException:
+            self.dirty = True          # keep the changes for the next save
+            raise
         self.last_save = time.time()
         log.info("manifest saved (generation %s)", self.data["generation"])
 
