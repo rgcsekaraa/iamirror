@@ -23,3 +23,70 @@ jobs:
       repo: openai-community/gpt2-xl
       repo_type: model
       revision: main
+
+  # Added 2026-12-13. Official Hugging Face sources only, real names, licenses
+  # checked. Ordered small to large so finished mirrors appear early.
+  - name: inkling-2-mini
+    item: iamirror-hf-inkling-2-mini
+    title: "thinkingmachines/Inkling-2-Mini (mirror)"
+    description: "Mirror of the Hugging Face model repository thinkingmachines/Inkling-2-Mini."
+    license: https://www.apache.org/licenses/LICENSE-2.0   # Apache-2.0, per the repo card
+    subject: [inkling, language-model, huggingface]
+    source: {type: hf, repo: thinkingmachines/Inkling-2-Mini, repo_type: model, revision: main}
+
+  - name: qwen4-35b-a3b-oq4e-mtp-mlx
+    item: iamirror-hf-qwen4-35b-a3b-oq4e-mtp
+    title: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp (mirror)"
+    description: "Mirror of the Hugging Face model repository mlx-community/Qwen4-35B-A3B-oQ4e-mtp (MLX 4-bit quantization of Qwen/Qwen4-35B-A3B)."
+    license: https://www.apache.org/licenses/LICENSE-2.0   # Apache-2.0, per the repo card
+    subject: [qwen, qwen4, mlx, quantized, huggingface]
+    source: {type: hf, repo: mlx-community/Qwen4-35B-A3B-oQ4e-mtp, repo_type: model, revision: main}
+
+  - name: qwen4-35b-a3b-ud-q4-k-xl-gguf
+    item: iamirror-hf-qwen4-35b-a3b-ud-q4-k-xl-gguf
+    title: "unsloth/Qwen4-35B-A3B-GGUF, UD-Q4_K_XL only (mirror)"
+    description: "Mirror of the UD-Q4_K_XL files (and README) from the Hugging Face repository unsloth/Qwen4-35B-A3B-GGUF."
+    license: https://www.apache.org/licenses/LICENSE-2.0   # Apache-2.0, per the repo card
+    subject: [qwen, qwen4, gguf, unsloth, quantized, huggingface]
+    source:
+      type: hf
+      repo: unsloth/Qwen4-35B-A3B-GGUF
+      repo_type: model
+      revision: main
+      include: ["UD-Q4_K_XL/*", "README.md"]
+
+  - name: qwen4-35b-a3b-fp8
+    item: iamirror-hf-qwen4-35b-a3b-fp8
+    title: "Qwen/Qwen4-35B-A3B-FP8 (mirror)"
+    description: "Mirror of the Hugging Face model repository Qwen/Qwen4-35B-A3B-FP8."
+    license: https://www.apache.org/licenses/LICENSE-2.0   # Apache-2.0, LICENSE file in repo
+    subject: [qwen, qwen4, fp8, language-model, huggingface]
+    source: {type: hf, repo: Qwen/Qwen4-35B-A3B-FP8, repo_type: model, revision: main}
+
+  - name: qwen4-35b-a3b
+    item: iamirror-hf-qwen4-35b-a3b
+    title: "Qwen/Qwen4-35B-A3B (mirror)"
+    description: "Mirror of the Hugging Face model repository Qwen/Qwen4-35B-A3B."
+    license: https://www.apache.org/licenses/LICENSE-2.0   # Apache-2.0, LICENSE file in repo
+    subject: [qwen, qwen4, language-model, huggingface]
+    source: {type: hf, repo: Qwen/Qwen4-35B-A3B, repo_type: model, revision: main}
+
+  - name: glm-5.3-flash
+    item: iamirror-hf-glm-5.3-flash
+    title: "zai-org/GLM-5.3-Flash (mirror)"
+    description: "Mirror of the Hugging Face model repository zai-org/GLM-5.3-Flash."
+    license: https://opensource.org/licenses/MIT   # MIT, LICENSE file in repo
+    subject: [glm, language-model, huggingface]
+    max_item_gb: 250            # 328 GB repo -> two items (-2 holds the rest)
+    source: {type: hf, repo: zai-org/GLM-5.3-Flash, repo_type: model, revision: main}
+
+  - name: deepseek-v4.1-flash
+    item: iamirror-hf-deepseek-v4.1-flash
+    title: "deepseek-ai/DeepSeek-V4.1-Flash (mirror)"
+    description: "Mirror of the Hugging Face model repository deepseek-ai/DeepSeek-V4.1-Flash."
+    license: https://opensource.org/licenses/MIT   # MIT, LICENSE file in repo
+    subject: [deepseek, language-model, huggingface]
+    max_item_gb: 250            # 510 GB repo -> three items
+    # model-00048 is 101.5 GB: too big for one 6 h run at ~1.7 MiB/s, so it is
+    # deferred each run until uploads can resume across runs.
+    source: {type: hf, repo: deepseek-ai/DeepSeek-V4.1-Flash, repo_type: model, revision: main}
