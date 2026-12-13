@@ -5,7 +5,7 @@ defaults:
   collection: opensource
   mediatype: data
   part_size_mb: 100
-  multipart_threshold_mb: 2048
+  multipart_threshold_mb: 256      # shards are 1.8-5 GB: split them so parts upload in parallel
   max_attempts_per_file: 5
   on_source_change: reupload
   workers: 4
