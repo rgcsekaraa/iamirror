@@ -215,10 +215,12 @@ class IA:
                 raise http.HTTPFailure("multipart aborted")
             return chunk
 
-        def put_part(n: int, chunk: bytes) -> None:
+        def put_part(n: int, chunk: bytes, read_s: float) -> None:
             if aborted.is_set():
                 return
+            t0 = time.time()
             self.wait_for_slot(item)
+            t1 = time.time()
             r = http.request(self.sess, "PUT",
                              f"{url}?partNumber={n}&uploadId={quote(upload_id)}",
                              headers={**auth, "Content-Length": str(len(chunk))},
@@ -228,8 +230,12 @@ class IA:
                 etags[n] = r.headers.get("ETag", "")
                 done_bytes[0] += len(chunk)
                 mib, secs = done_bytes[0] / (1 << 20), time.time() - started
-            log.info("  part %d uploaded (%d MiB so far, %.1f MiB/s)", n, mib,
-                     mib / secs if secs else 0)
+            put_s = time.time() - t1
+            # timings show which side is slow: source read, IA limiter wait, or IA PUT
+            log.info("  part %d uploaded (%d MiB so far, %.1f MiB/s overall; "
+                     "read %.1fs, limiter %.1fs, put %.1fs = %.1f MiB/s)", n, mib,
+                     mib / secs if secs else 0, read_s, t1 - t0, put_s,
+                     len(chunk) / (1 << 20) / put_s if put_s else 0)
 
         conc = max(1, int(concurrency))
         ex = ThreadPoolExecutor(max_workers=conc,
@@ -250,11 +256,12 @@ class IA:
                 settle(conc)            # don't read ahead more than one part
                 if n > 0:
                     src.refresh()       # don't read from a connection left idle meanwhile
+                t_read = time.time()
                 chunk = src.read_exact(part_size)
                 if not chunk and n > 0:
                     break
                 n += 1
-                inflight.add(ex.submit(put_part, n, chunk))
+                inflight.add(ex.submit(put_part, n, chunk, time.time() - t_read))
                 if len(chunk) < part_size:
                     break
             settle(1)                   # wait for all parts
