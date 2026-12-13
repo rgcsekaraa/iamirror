@@ -4,11 +4,12 @@ control_item: iamirror-mirror-control
 defaults:
   collection: opensource
   mediatype: data
-  part_size_mb: 100
-  multipart_threshold_mb: 256      # shards are 1.8-5 GB: split them so parts upload in parallel
+  part_size_mb: 512                # fewer, bigger parts: each part is one IA task
+  multipart_threshold_mb: 5120     # files up to 5 GB go in one PUT = one IA task
   max_attempts_per_file: 5
   on_source_change: reupload
-  workers: 4
+  workers: 5
+  part_concurrency: 2
   post_run_checks: true
 
 jobs:

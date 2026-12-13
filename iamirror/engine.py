@@ -8,6 +8,7 @@ import posixpath
 import signal
 import threading
 import time
+from itertools import zip_longest
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import quote
 
@@ -191,11 +192,15 @@ class Runner:
             if not job.get("license"):
                 raise ValueError(f"job {job['name']}: 'license' is required (a URL "
                                  "to the license that lets you redistribute these files)")
-        work_items: list[tuple[dict, SourceFile]] = []
+        per_job: list[list[tuple[dict, SourceFile]]] = []
         for job in jobs:
             files = resolve(self.sess, job["source"])
             log.info("== job %s: %d file(s) from source", job["name"], len(files))
-            work_items += [(job, sf) for sf in files]
+            per_job.append([(job, sf) for sf in files])
+        # Interleave jobs round-robin: IA processes each item's write tasks one
+        # at a time, so workers spread over several items go faster than
+        # workers all queueing on one item.
+        work_items = [p for group in zip_longest(*per_job) for p in group if p]
         log.info("%d file(s) in all; %d at a time", len(work_items),
                  int(self.defaults["workers"]))
         ckpt = min([float(j.get("checkpoint_s", 300)) for j in jobs] or [300])
