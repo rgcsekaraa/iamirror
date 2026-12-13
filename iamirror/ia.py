@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 
@@ -181,8 +183,11 @@ class IA:
                      body_factory=body, attempts=attempts, timeout=UPLOAD_TIMEOUT)
 
     def put_multipart(self, item: str, key: str, src: SourceStream, headers: dict,
-                      part_size: int) -> None:
-        """S3 multipart: holds one part in RAM; a failed part is retried alone."""
+                      part_size: int, concurrency: int = 1) -> None:
+        """S3 multipart. The source is read in order (so its running md5 stays
+        valid) while up to `concurrency` parts are PUT at once: one slow IA
+        response no longer stalls the whole file. RAM: (concurrency+1) parts.
+        A failed part is retried alone."""
         if self.dry_run:
             log.info("[dry-run] multipart %s/%s", item, key)
             return
@@ -198,40 +203,79 @@ class IA:
             raise MultipartUnsupported("no UploadId in response")
 
         auth = self.auth
-        parts: list[tuple[int, str]] = []
+        etags: dict[int, str] = {}
+        done_bytes = [0]
+        mu = threading.Lock()
+        started = time.time()
+
+        aborted = threading.Event()
+
+        def body(chunk: bytes) -> bytes:
+            if aborted.is_set():        # another part failed: stop retrying this one
+                raise http.HTTPFailure("multipart aborted")
+            return chunk
+
+        def put_part(n: int, chunk: bytes) -> None:
+            if aborted.is_set():
+                return
+            self.wait_for_slot(item)
+            r = http.request(self.sess, "PUT",
+                             f"{url}?partNumber={n}&uploadId={quote(upload_id)}",
+                             headers={**auth, "Content-Length": str(len(chunk))},
+                             body_factory=lambda: body(chunk),
+                             attempts=PART_ATTEMPTS, timeout=UPLOAD_TIMEOUT)
+            with mu:
+                etags[n] = r.headers.get("ETag", "")
+                done_bytes[0] += len(chunk)
+                mib, secs = done_bytes[0] / (1 << 20), time.time() - started
+            log.info("  part %d uploaded (%d MiB so far, %.1f MiB/s)", n, mib,
+                     mib / secs if secs else 0)
+
+        conc = max(1, int(concurrency))
+        ex = ThreadPoolExecutor(max_workers=conc,
+                                thread_name_prefix=threading.current_thread().name + "p")
+        inflight: set = set()
+        ok = False
+
+        def settle(block_until_below: int) -> None:
+            nonlocal inflight
+            while len(inflight) >= block_until_below and inflight:
+                done, inflight = wait(inflight, return_when=FIRST_COMPLETED)
+                for f in done:
+                    f.result()          # a part that ran out of retries fails the file
+
         try:
             n = 0
             while True:
+                settle(conc)            # don't read ahead more than one part
                 if n > 0:
-                    src.refresh()   # don't read from a connection left idle during the last part's upload
+                    src.refresh()       # don't read from a connection left idle meanwhile
                 chunk = src.read_exact(part_size)
                 if not chunk and n > 0:
                     break
                 n += 1
-                self.wait_for_slot(item)
-                r = http.request(self.sess, "PUT",
-                                 f"{url}?partNumber={n}&uploadId={quote(upload_id)}",
-                                 headers={**auth, "Content-Length": str(len(chunk))},
-                                 body_factory=lambda c=chunk: c,
-                                 attempts=PART_ATTEMPTS, timeout=UPLOAD_TIMEOUT)
-                parts.append((n, r.headers.get("ETag", "")))
-                log.info("  part %d uploaded (%d MiB so far)", n, src.pos >> 20)
+                inflight.add(ex.submit(put_part, n, chunk))
                 if len(chunk) < part_size:
                     break
+            settle(1)                   # wait for all parts
             body = "<CompleteMultipartUpload>" + "".join(
-                f"<Part><PartNumber>{i}</PartNumber><ETag>{et}</ETag></Part>"
-                for i, et in parts) + "</CompleteMultipartUpload>"
+                f"<Part><PartNumber>{i}</PartNumber><ETag>{etags[i]}</ETag></Part>"
+                for i in sorted(etags)) + "</CompleteMultipartUpload>"
             r = http.request(self.sess, "POST", f"{url}?uploadId={quote(upload_id)}",
                              headers=auth, data=body.encode(), attempts=6)
             if "<Error>" in r.text:     # S3 can report failure inside a 200
                 raise http.HTTPFailure(f"multipart complete failed: {r.text[:300]}")
-        except BaseException:
-            try:
-                self.sess.delete(f"{url}?uploadId={quote(upload_id)}", headers=auth,
-                                 timeout=30)
-            except Exception:
-                pass
-            raise
+            ok = True
+        finally:
+            if not ok:
+                aborted.set()
+            ex.shutdown(wait=True, cancel_futures=True)   # in-flight parts end quickly once aborted
+            if not ok:
+                try:
+                    self.sess.delete(f"{url}?uploadId={quote(upload_id)}", headers=auth,
+                                     timeout=30)
+                except Exception:
+                    pass
 
     # -- item metadata writes (used for the run lock) ---------------------------
     def patch_metadata(self, item: str, patch: list[dict]) -> None:

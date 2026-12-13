@@ -56,7 +56,7 @@ problems) shows up as a red run and GitHub emails you.
 | **Upstream file changes** | Each file has a fingerprint (HF blob/LFS hash, Drive MD5, URL ETag/Last-Modified). Changed → re-uploaded; IA keeps the old copy in the item's `history/`. HF repos are pinned to one commit per run. |
 | **Files that keep failing** | Attempts are counted across runs; after `max_attempts_per_file` the file is parked (shown by `status`) instead of retried forever. A source change un-parks it. |
 | **Very large items** | `max_item_gb` rolls over to `<item>-2`, `<item>-3`, … |
-| **Slow uploads** | `workers` files upload in parallel within one run (default 4). Above ~4-6 IA starts rate-limiting the account, which the limiter above handles. |
+| **Slow uploads** | IA's speed per connection is low (~1.7 MiB/s) and uneven, so uploads run in parallel two ways: `workers` files at once, across all jobs (default 4), and `part_concurrency` parts of each large file at once (default 4). The source is still read in order, so the md5 check stays valid. If IA rate-limits the account, the limiter above slows things down. |
 | **Transient failures** | Every request retries; at the end of a run its failed files get one more pass after `retry_delay_s`; anything still failing is retried by later runs, up to `max_attempts_per_file`. |
 | **Proving the copy is exact** | After uploading, a run waits for IA to finish processing, verifies the new files (size + MD5 vs IA) and audits them against the source's own hash (HF SHA-256/git SHA-1, Drive MD5). Mismatches are re-uploaded automatically. Plain URLs publish no hash, so they get verify only. |
 | **Interrupted runs** | Checkpoints the manifest every 5 minutes and on SIGTERM / Ctrl-C; whatever is lost is re-adopted from IA's file list. |

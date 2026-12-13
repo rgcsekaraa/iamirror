@@ -8,6 +8,7 @@ defaults:
   collection: opensource         # the collection any account can upload to
   mediatype: data
   part_size_mb: 100              # RAM per multipart part
+  part_concurrency: 4            # parts of one file uploaded at once (RAM: (n+1) x part size)
   multipart_threshold_mb: 2048   # files bigger than this upload in parts
   max_buffer_mb: 512             # unknown-size files, if IA refuses multipart
   max_item_gb: 0                 # e.g. 500 -> roll over to <item>-2, <item>-3 ...

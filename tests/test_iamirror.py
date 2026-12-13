@@ -37,6 +37,7 @@ class World:
         self.requests = []
         self.active = 0
         self.max_active = 0
+        self.put_delay = 0.05
         self.mu = threading.Lock()
 
 
@@ -116,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
             with W.mu:
                 W.active += 1
                 W.max_active = max(W.max_active, W.active)
-            REAL_SLEEP(0.05)
+            REAL_SLEEP(W.put_delay)
             with W.mu:
                 W.active -= 1
         if "uploadId" in q:
@@ -266,6 +267,22 @@ class T(unittest.TestCase):
         self.assertEqual(len(puts), 4)      # 1 MiB parts: 3 full + 1 partial
         gets = [p for m, p in W.requests if m == "GET" and p == "/src/3500000"]
         self.assertEqual(len(gets), 4)      # a fresh ranged GET per part
+
+    def test_parts_of_one_file_upload_in_parallel(self):
+        W.put_delay = 0.4                                     # IA slower than the source, as live
+        r, code = run(cfg(["/src/6500000"], multipart_threshold_mb=1, part_concurrency=3))
+        self.assertEqual(code, 0)
+        self.assertEqual(stored("6500000"), blob(6500000))   # parts reassembled in order
+        self.assertGreater(W.max_active, 1)                   # really concurrent
+        self.assertLessEqual(W.max_active, 3)                 # but capped
+        self.assertEqual(manifest()["files"][next(iter(manifest()["files"]))]["status"], "verified")
+
+    def test_failed_part_fails_the_file_and_retries(self):
+        W.fail_put_503 = 10 ** 6                              # every data PUT fails
+        r, code = run(cfg(["/src/3500000"], multipart_threshold_mb=1, part_concurrency=3,
+                          max_attempts_per_file=1, retry_delay_s=0))
+        self.assertEqual(code, 1)
+        self.assertNotIn("3500000", W.items.get("test-data", {"files": {}})["files"])
 
     def test_unknown_length_uses_multipart(self):
         r, code = run(cfg(["/src/1500000/nolen"]))

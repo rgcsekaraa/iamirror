@@ -25,6 +25,7 @@ DEFAULTS = {
     "collection": "opensource",      # the collection any account may upload to
     "mediatype": "data",
     "part_size_mb": 100,             # RAM used per multipart part
+    "part_concurrency": 4,           # parts of ONE file uploaded at the same time
     "multipart_threshold_mb": 2048,  # files above this use multipart
     "max_buffer_mb": 512,            # unknown-size files without multipart support
     "max_item_gb": 0,                # 0 = no sharding; else roll over to item-2, item-3...
@@ -335,7 +336,8 @@ class Runner:
                 self.ia.put_stream(item, key, src, headers)
             else:
                 try:
-                    self.ia.put_multipart(item, key, src, headers, part)
+                    self.ia.put_multipart(item, key, src, headers, part,
+                                          int(self.opt(job, "part_concurrency")))
                 except MultipartUnsupported as e:
                     log.warning("multipart not available (%s); falling back", e)
                     if src.pos:
