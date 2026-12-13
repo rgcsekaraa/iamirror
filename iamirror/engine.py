@@ -161,13 +161,8 @@ class Runner:
         check_bad = 0
         try:
             st.load()
-            for job in self.cfg["jobs"]:
-                if only_job and job["name"] != only_job:
-                    continue
-                if not self.time_left():
-                    log.info("runtime budget used; stopping (next run continues)")
-                    break
-                self.run_job(job)
+            jobs = [j for j in self.cfg["jobs"] if not only_job or j["name"] == only_job]
+            self.run_jobs(jobs)
             st.save()
             if (self.uploaded_now and not self.ia.dry_run and self.time_left()
                     and self.defaults["post_run_checks"]):
@@ -188,19 +183,25 @@ class Runner:
         log.info("done: %s", self.stats)
         return 1 if (failed or check_bad) else 0
 
-    def run_job(self, job: dict) -> None:
-        name = job["name"]
-        if not job.get("license"):
-            raise ValueError(f"job {name}: 'license' is required (a URL to the "
-                             "license that lets you redistribute these files)")
-        log.info("== job %s", name)
-        files = resolve(self.sess, job["source"])
-        log.info("%d file(s) from source; %d at a time", len(files),
-                 int(self.opt(job, "workers")))
-        ckpt = float(job.get("checkpoint_s", 300))
-        failed: list[SourceFile] = []
+    def run_jobs(self, jobs: list[dict]) -> None:
+        """Copy every job's files through ONE worker pool, so a long single
+        file in one job doesn't leave the other workers idle."""
+        for job in jobs:
+            if not job.get("license"):
+                raise ValueError(f"job {job['name']}: 'license' is required (a URL "
+                                 "to the license that lets you redistribute these files)")
+        work_items: list[tuple[dict, SourceFile]] = []
+        for job in jobs:
+            files = resolve(self.sess, job["source"])
+            log.info("== job %s: %d file(s) from source", job["name"], len(files))
+            work_items += [(job, sf) for sf in files]
+        log.info("%d file(s) in all; %d at a time", len(work_items),
+                 int(self.defaults["workers"]))
+        ckpt = min([float(j.get("checkpoint_s", 300)) for j in jobs] or [300])
+        failed: list[tuple[dict, SourceFile]] = []
 
-        def work(sf: SourceFile) -> None:
+        def work(pair: tuple[dict, SourceFile]) -> None:
+            job, sf = pair
             if not self.time_left():
                 return
             try:
@@ -213,17 +214,17 @@ class Runner:
                 outcome = "failed"
             if outcome == "failed":
                 with self._mu:
-                    failed.append(sf)
+                    failed.append(pair)
 
-        self.run_pool(job, work, files, ckpt)
+        self.run_pool(None, work, work_items, ckpt)
 
         # end-of-run retry: transient IA trouble often clears within minutes
         if failed and self.time_left():
-            delay = float(self.opt(job, "retry_delay_s"))
+            delay = float(self.defaults["retry_delay_s"])
             log.info("retrying %d failed file(s) in %ds", len(failed), delay)
             time.sleep(delay)
             retry, failed[:] = list(failed), []
-            self.run_pool(job, work, retry, ckpt)
+            self.run_pool(None, work, retry, ckpt)
             self.inc("retried_ok", len(retry) - len(failed))
 
     # -- checks after a run -------------------------------------------------------

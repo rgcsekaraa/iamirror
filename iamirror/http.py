@@ -90,7 +90,10 @@ def request(sess: requests.Session, method: str, url: str, *,
             body = resp.text[:500] if not kw.get("stream") else ""
             last = HTTPFailure(f"{method} {url} -> {resp.status_code}",
                                resp.status_code, body)
-            if resp.status_code not in RETRY_STATUS:
+            # IA answers 409 BucketAlreadyExists to a parallel PUT while an
+            # item made by another of our uploads is still being created
+            creating = resp.status_code == 409 and "BucketAlreadyExists" in body
+            if resp.status_code not in RETRY_STATUS and not creating:
                 raise last
             log.warning("  %s %s -> %s (attempt %d/%d)", method,
                         _short(url), resp.status_code, attempt + 1, attempts)
